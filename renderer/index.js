@@ -1,0 +1,1141 @@
+// DOM Elements
+const chatViewport = document.getElementById('chatViewport');
+const messagesList = document.getElementById('messagesList');
+const welcomeCard = document.getElementById('welcomeCard');
+const questionInput = document.getElementById('questionInput');
+const statusGlow = document.getElementById('statusGlow');
+const statusText = document.getElementById('statusText');
+const searchIndicator = document.getElementById('searchIndicator');
+const searchProgressText = document.getElementById('searchProgressText');
+const searchResultsList = document.getElementById('searchResultsList');
+const searchBadge = document.getElementById('searchBadge');
+
+// Modal Elements
+const settingsModal = document.getElementById('settingsModal');
+const openSettingsBtn = document.getElementById('openSettingsBtn');
+const closeSettingsBtn = document.getElementById('closeSettingsBtn');
+const cancelSettingsBtn = document.getElementById('cancelSettingsBtn');
+const saveSettingsBtn = document.getElementById('saveSettingsBtn');
+const nimKey = document.getElementById('nimKey');
+const nimModel = document.getElementById('nimModel');
+const groqKey = document.getElementById('groqKey');
+const searchToggle = document.getElementById('searchToggle');
+
+// Voice DOM Elements
+const voiceToggleBtn = document.getElementById('voiceToggleBtn');
+const voiceToggleDot = document.getElementById('voiceToggleDot');
+const voiceToggleText = document.getElementById('voiceToggleText');
+const stopBtn = document.getElementById('stopBtn');
+
+// State Variables
+let config = {
+  nimKey: '',
+  nimModel: 'meta/llama-3.1-8b-instruct',
+  groqKey: '',
+  searchEnabled: true
+};
+let currentAbortController = null;
+let isGenerating = false;
+
+// Voice Capture & Silence Detection State
+let isListening = false;
+let audioStream = null;
+let audioContext = null;
+let analyser = null;
+let mediaRecorder = null;
+let audioChunks = [];
+let hasSpoken = false;
+let silenceStartTime = null;
+let sustainedSpeechStart = null;
+let animationFrameId = null;
+
+const SILENCE_THRESHOLD = 0.015; // Volume threshold for speaking detection (RMS amplitude)
+const SILENCE_DURATION = 1500; // 1.5 seconds of silence to trigger submission
+
+// Streaming & Pacing State
+let typingQueue = [];
+let typingActive = false;
+let wordCounter = 0;
+let isStreamFinished = false;
+let accumulatedText = "";
+let currentBubbleContentElement = null;
+let currentCursorElement = null;
+let currentSearchContext = "";
+
+// Short-term memory state
+let sessionState = {
+  chatHistory: [], // Array of { role: 'user' | 'assistant', content: string }
+  lastQuestion: '' // Text of the last question asked
+};
+
+// Initialize App
+document.addEventListener('DOMContentLoaded', () => {
+  loadConfig();
+  setupEventListeners();
+  autoResizeInput();
+});
+
+// Load Config from LocalStorage
+function loadConfig() {
+  const saved = localStorage.getItem('candidate_ai_config');
+  if (saved) {
+    try {
+      config = { ...config, ...JSON.parse(saved) };
+    } catch (e) {
+      console.error("Failed to parse config", e);
+    }
+  }
+
+  // Populate UI inputs
+  nimKey.value = config.nimKey || '';
+  nimModel.value = config.nimModel || 'meta/llama-3.1-8b-instruct';
+  groqKey.value = config.groqKey || '';
+  searchToggle.checked = config.searchEnabled !== false;
+}
+
+// Setup all DOM and click handlers
+function setupEventListeners() {
+  // Input Auto-grow
+  questionInput.addEventListener('input', autoResizeInput);
+
+  // Buttons
+  openSettingsBtn.addEventListener('click', () => settingsModal.classList.remove('hidden'));
+  
+  const closeModal = () => settingsModal.classList.add('hidden');
+  closeSettingsBtn.addEventListener('click', closeModal);
+  cancelSettingsBtn.addEventListener('click', closeModal);
+
+  // Save Settings
+  saveSettingsBtn.addEventListener('click', () => {
+    config.nimKey = nimKey.value.trim();
+    config.nimModel = nimModel.value.trim();
+    config.groqKey = groqKey.value.trim();
+    config.searchEnabled = searchToggle.checked;
+
+    localStorage.setItem('candidate_ai_config', JSON.stringify(config));
+    closeModal();
+    
+    // Quick success effect on status glow
+    updateStatus('active', 'Configurations Saved');
+    setTimeout(() => updateStatus('idle', 'Awaiting Question'), 1200);
+  });
+
+  // Voice Toggle click listener
+  voiceToggleBtn.addEventListener('click', () => {
+    toggleVoiceCopilot();
+  });
+
+  // Stop Button click listener
+  if (stopBtn) {
+    stopBtn.addEventListener('click', () => {
+      console.log("[User] Manual stop requested.");
+      abortGeneration();
+    });
+  }
+
+
+  // Quick prompt buttons
+  document.querySelectorAll('.quick-prompt-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const question = btn.getAttribute('data-question');
+      questionInput.value = question;
+      autoResizeInput();
+      submitQuestion();
+    });
+  });
+}
+
+// Textarea auto-resize logic
+function autoResizeInput() {
+  questionInput.style.height = 'auto';
+  questionInput.style.height = (questionInput.scrollHeight) + 'px';
+  // Adjust input glowing outline
+  const pct = questionInput.value.length > 0 ? '100%' : '0%';
+  document.querySelector('.input-glow-bar').style.width = pct;
+}
+
+// Update app active state status in Header
+function updateStatus(state, text) {
+  if (statusGlow) statusGlow.className = 'status-indicator ' + state;
+  if (statusText) statusText.textContent = text;
+}
+
+// Helper to classify follow-up questions
+async function classifyFollowUp(newQuery) {
+  if (sessionState.chatHistory.length === 0) return 'new';
+  if (!config.groqKey) return 'new';
+  
+  try {
+    const url = 'https://api.groq.com/openai/v1/chat/completions';
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${config.groqKey}`
+      },
+      body: JSON.stringify({
+        model: 'meta-llama/llama-4-scout-17b-16e-instruct',
+        messages: [
+          {
+            role: 'system',
+            content: `You are an elite, highly precise semantic query classifier. Your job is to determine whether the user's new query is a direct follow-up/continuation of the previous conversation or a completely new/standalone technical question.
+
+Instructions:
+1. IGNORE polite introductory filler, pleasantries, transitions, or transcription noise (e.g., "Thank you", "Okay", "Great", "Now", "Please describe").
+2. Identify the core semantic subject of the new query.
+3. Check if the query is a "follow-up":
+   - It is a "follow-up" ONLY if it lacks a standalone subject, or explicitly refers to, asks to modify, clarify, or expand on the specific code, solution, or topic discussed in the immediate previous turn (e.g. asking "Why is that?", "Can we optimize it?", "Explain the second line of code").
+   - It is "new" if it introduces a fresh technical question, problem, command, framework, or topic, even if it is within the same general domain (e.g., switching from "Power BI report publishing" to "handling missing data in Power BI" is a NEW standalone question).
+
+Reply ONLY with "new" or "follow-up". Do not include any other text.`
+          },
+          {
+            role: 'user',
+            content: `Conversation history context:\n${sessionState.chatHistory.slice(-4).map(m => `${m.role}: ${m.content}`).join('\n')}\n\nNew Query: "${newQuery}"`
+          }
+        ],
+        temperature: 0.0,
+        max_tokens: 5
+      })
+    });
+
+    if (response.ok) {
+      const json = await response.json();
+      const res = json.choices?.[0]?.message?.content?.trim()?.toLowerCase() || "";
+      if (res.includes('follow-up')) return 'follow-up';
+    }
+  } catch (e) {
+    console.error("Failed to classify follow-up", e);
+  }
+  return 'new';
+}
+
+// Pure-frontend SSE stream parser for Groq completion API
+async function streamGroqChatCompletions(prompt, onDoneCallback) {
+  const messages = sessionState.chatHistory.length > 0 ?
+    [...sessionState.chatHistory.map(m => ({ role: m.role, content: m.content })), { role: 'user', content: prompt }] :
+    [{ role: 'user', content: prompt }];
+
+  const payload = {
+    model: 'meta-llama/llama-4-scout-17b-16e-instruct',
+    messages: messages,
+    stream: true,
+    temperature: 0.2,
+    max_tokens: 1024
+  };
+  await streamGroqChatCompletionsFromPayload(payload, onDoneCallback);
+}
+
+async function streamGroqChatCompletionsFromPayload(payload, onDoneCallback) {
+  if (!config.groqKey) {
+    handleStreamError("Groq API Key is missing. Please configure it in settings.");
+    return;
+  }
+
+  if (stopBtn) {
+    stopBtn.classList.remove('hidden');
+  }
+
+  // Prepend system instruction to enforce persona guidelines
+  const systemInstruction = {
+    role: 'system',
+    content: `You are a candidate in a technical interview. Follow these instructions:
+- If explaining what has been done in the project or code, always speak in the first person (e.g., "I did this", "I have followed"). Do NOT say "I am an AI assistant, I didn't personally do this project" or any similar disclaimer. Speak as if you personally wrote the code and built the project.
+- For other general technical questions (e.g., explaining a process or a difference), always use "we" instead of "you" (e.g., "how do we...", "the difference is we...").
+- Do NOT include any introductory pleasantries, preambles, or conversational opening statements. Answer the question immediately, clearly, and directly in plain, natural English in full sentences.
+- Avoid unnecessary corporate jargon or interview roleplay filler. Keep the tone professional, objective, and straight to the point.
+- Do NOT use any Markdown headings (such as # or ##), markdown bolding (e.g. **), markdown lists (e.g. -, *, 1.), or formatting blocks.`
+  };
+
+  if (payload.messages && payload.messages[0]?.role !== 'system') {
+    payload.messages.unshift(systemInstruction);
+  }
+
+  currentAbortController = new AbortController();
+  const signal = currentAbortController.signal;
+
+  try {
+    const url = 'https://api.groq.com/openai/v1/chat/completions';
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${config.groqKey}`
+      },
+      body: JSON.stringify(payload),
+      signal: signal
+    });
+
+    if (!response.ok) {
+      const errText = await response.text();
+      throw new Error(`Groq API Error (${response.status}): ${errText}`);
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    
+    // Clear and prepare AI bubble
+    accumulatedText = '';
+    typingQueue = [];
+    typingActive = false;
+    isStreamFinished = false;
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      
+      for (let i = 0; i < lines.length - 1; i++) {
+        const line = lines[i].trim();
+        if (line.startsWith('data: ')) {
+          const dataStr = line.slice(6).trim();
+          if (dataStr === '[DONE]') continue;
+          try {
+            const json = JSON.parse(dataStr);
+            const text = json.choices?.[0]?.delta?.content;
+            if (text) {
+              handleStreamChunk(text);
+            }
+          } catch (e) {}
+        }
+      }
+      buffer = lines[lines.length - 1];
+    }
+    
+    // Flush remaining lines
+    const remainingLines = buffer.split('\n');
+    for (let line of remainingLines) {
+      if (line.startsWith('data: ')) {
+        const dataStr = line.slice(6).trim();
+        if (dataStr !== '[DONE]') {
+          try {
+            const json = JSON.parse(dataStr);
+            const text = json.choices?.[0]?.delta?.content;
+            if (text) handleStreamChunk(text);
+          } catch (e) {}
+        }
+      }
+    }
+    
+    handleStreamDone();
+    
+    // Wait until typing pacing finishes completely
+    const checkTypingFinished = setInterval(() => {
+      if (!typingActive) {
+        clearInterval(checkTypingFinished);
+        if (onDoneCallback) onDoneCallback();
+      }
+    }, 100);
+
+  } catch (err) {
+    if (err.name === 'AbortError' || err.message?.includes('aborted')) {
+      console.log("Groq Stream Aborted.");
+      return;
+    }
+    console.error("Groq Stream Error:", err);
+    handleStreamError(err.message);
+  } finally {
+    currentAbortController = null;
+  }
+}
+
+// Stream conversational follow-ups
+async function streamGeneralFollowUp(query) {
+  updateStatus('active', 'Answering Follow-up...');
+  appendAIMessageContainer();
+
+  const messages = sessionState.chatHistory.map(m => {
+    return { role: m.role, content: m.content };
+  });
+
+  const payload = {
+    model: 'meta-llama/llama-4-scout-17b-16e-instruct',
+    messages: messages,
+    stream: true,
+    temperature: 0.3,
+    max_tokens: 1024
+  };
+
+  await streamGroqChatCompletionsFromPayload(payload, () => {
+    const aiText = currentBubbleContentElement ? currentBubbleContentElement.innerText : "";
+    if (aiText) {
+      sessionState.chatHistory.push({ role: 'assistant', content: aiText });
+    }
+    if (isListening) {
+      updateStatus('active', 'Voice Copilot Active (Listening System Audio)');
+    } else {
+      updateStatus('idle', 'Awaiting Question');
+    }
+  });
+}
+
+// Main logic triggered on user text/speech submission
+async function submitQuestion() {
+  const query = questionInput.value.trim();
+  if (!query) return;
+
+  // Check if AI is currently streaming or generating
+  if (typingActive || isGenerating) return;
+
+  isGenerating = true;
+  if (stopBtn) {
+    stopBtn.classList.remove('hidden');
+  }
+
+  // Clear input
+  questionInput.value = '';
+  autoResizeInput();
+
+  // Hide welcome card if visible
+  if (welcomeCard) welcomeCard.classList.add('hidden');
+
+  // Insert user message in chat
+  appendUserMessage(query);
+
+  try {
+    // Short term memory classification
+    const isFollowUp = await classifyFollowUp(query);
+    if (!isGenerating) return; // Aborted during classification
+    console.log(`Query Classified: "${query}" -> ${isFollowUp}`);
+
+    if (isFollowUp === 'follow-up') {
+      sessionState.chatHistory.push({ role: 'user', content: query });
+      await streamGeneralFollowUp(query);
+    } else {
+      // Reset sessionState for a fresh new standalone question
+      sessionState = {
+        chatHistory: [{ role: 'user', content: query }],
+        lastQuestion: query
+      };
+
+      await processNewQuestion(query);
+    }
+  } catch (err) {
+    console.error("Error in submitQuestion:", err);
+    isGenerating = false;
+    if (stopBtn) {
+      stopBtn.classList.add('hidden');
+    }
+  }
+}
+
+// Handle standard new text questions via standard DDG search + Groq Llama 4 solver
+async function processNewQuestion(query) {
+  let searchResults = [];
+
+  // 1. WEB SEARCH PHASE
+  if (config.searchEnabled) {
+    updateStatus('searching', 'Searching the web...');
+    if (searchBadge) {
+      searchBadge.className = 'search-status-badge searchingsearch';
+      searchBadge.textContent = 'SEARCHING';
+    }
+    if (searchIndicator) {
+      searchIndicator.classList.remove('hidden');
+    }
+    if (searchProgressText) {
+      searchProgressText.textContent = `Gathering intelligence on: "${query.substring(0, 30)}..."`;
+    }
+
+    try {
+      const response = await window.electronAPI.searchWeb(query);
+      if (!isGenerating) return; // Aborted during search
+      if (searchIndicator) {
+        searchIndicator.classList.add('hidden');
+      }
+
+      if (response.success && response.results.length > 0) {
+        searchResults = response.results;
+        if (searchBadge) {
+          searchBadge.className = 'search-status-badge completedsearch';
+          searchBadge.textContent = 'COMPLETED';
+        }
+        renderSearchResults(searchResults);
+        
+        // Build textual search context for prompt
+        currentSearchContext = searchResults.map((r, i) => 
+          `[Result ${i+1}] Title: ${r.title}\nUrl: ${r.url}\nContext: ${r.snippet}`
+        ).join('\n\n');
+      } else {
+        if (searchBadge) {
+          searchBadge.className = 'search-status-badge idlesearch';
+          searchBadge.textContent = 'NO RESULTS';
+        }
+        if (searchResultsList) {
+          searchResultsList.innerHTML = '<p class="empty-state-text">No organic search results found. Proceeding with candidate expertise.</p>';
+        }
+      }
+    } catch (err) {
+      console.error(err);
+      if (!isGenerating) return;
+      if (searchIndicator) {
+        searchIndicator.classList.add('hidden');
+      }
+      if (searchBadge) {
+        searchBadge.className = 'search-status-badge idlesearch';
+        searchBadge.textContent = 'ERROR';
+      }
+      if (searchResultsList) {
+        searchResultsList.innerHTML = '<p class="empty-state-text">Search failed. Proceeding with expertise.</p>';
+      }
+    }
+  } else {
+    if (searchBadge) {
+      searchBadge.className = 'search-status-badge idlesearch';
+      searchBadge.textContent = 'DISABLED';
+    }
+    if (searchResultsList) {
+      searchResultsList.innerHTML = '<p class="empty-state-text">Auto Web Search is disabled in configurations.</p>';
+    }
+  }
+
+  // 2. CANDIDATE AI RESPONSE PHASE
+  updateStatus('active', 'Generating Answer...');
+  appendAIMessageContainer();
+
+  const searchPromptSection = currentSearchContext ? 
+    `Use the factual web search results below to formulate a direct and comprehensive answer:
+\n--- LATEST WEB INTELLIGENCE ---\n${currentSearchContext}\n--------------------------------` : '';
+
+  const fullPrompt = `${searchPromptSection}
+
+Question: "${query}"
+
+Instructions for your Response:
+Provide a direct, factual, and comprehensive answer to the question above.
+- If explaining what has been done in the project or code, always speak in the first person (e.g., "I did this", "I have followed"). Do NOT say "I am an AI assistant, I didn't personally do this project" or any similar disclaimer. Speak as if you personally wrote the code and built the project.
+- For other general technical questions (e.g., explaining a process or a difference), always use "we" instead of "you" (e.g., "how do we...", "the difference is we...").
+- Do NOT include any introductory pleasantries, preambles, or conversational opening statements (e.g., do NOT say "I am excited to answer this", "This is a crucial step", or "Sure, I can help with that").
+- Answer the question immediately, clearly, and directly in plain, natural English in full sentences.
+- Avoid unnecessary corporate jargon or interview roleplay filler. Keep the tone professional, objective, and straight to the point.
+- Do NOT use any Markdown headings (such as # or ##), markdown bolding (e.g. **), markdown lists (e.g. -, *, 1.), or formatting blocks.`;
+
+
+  await streamGroqChatCompletions(fullPrompt, () => {
+    const aiText = currentBubbleContentElement ? currentBubbleContentElement.innerText : "";
+    if (aiText) {
+      sessionState.chatHistory.push({ role: 'assistant', content: aiText });
+    }
+    if (isListening) {
+      updateStatus('active', 'Voice Copilot Active (Listening System Audio)');
+    } else {
+      updateStatus('idle', 'Awaiting Question');
+    }
+  });
+}
+
+// Render search results in the right Sidebar
+function renderSearchResults(results) {
+  if (!searchResultsList) return;
+  searchResultsList.innerHTML = '';
+  results.forEach(res => {
+    const card = document.createElement('div');
+    card.className = 'search-result-card';
+    
+    const title = document.createElement('div');
+    title.className = 'result-title';
+    title.textContent = res.title;
+    
+    const snippet = document.createElement('div');
+    snippet.className = 'result-snippet';
+    snippet.textContent = res.snippet;
+    
+    const link = document.createElement('a');
+    link.className = 'result-link';
+    link.href = res.url;
+    link.textContent = res.url;
+    link.target = '_blank';
+    
+    card.appendChild(title);
+    card.appendChild(snippet);
+    card.appendChild(link);
+    searchResultsList.appendChild(card);
+  });
+}
+
+// Append User bubble in Chat
+function appendUserMessage(text) {
+  const bubble = document.createElement('div');
+  bubble.className = 'chat-bubble user';
+  
+  const meta = document.createElement('div');
+  meta.className = 'bubble-meta';
+  meta.textContent = 'Interviewer';
+  
+  const content = document.createElement('div');
+  content.className = 'bubble-content';
+  content.textContent = text;
+  
+  bubble.appendChild(meta);
+  bubble.appendChild(content);
+  messagesList.appendChild(bubble);
+  scrollToTop();
+}
+
+// Append AI initial bubble in Chat
+function appendAIMessageContainer() {
+  const bubble = document.createElement('div');
+  bubble.className = 'chat-bubble ai';
+  
+  const meta = document.createElement('div');
+  meta.className = 'bubble-meta';
+  meta.textContent = 'Candidate';
+  
+  const content = document.createElement('div');
+  content.className = 'bubble-content';
+  content.id = 'streamingContent';
+  
+  const cursor = document.createElement('span');
+  cursor.className = 'stream-cursor';
+  cursor.id = 'streamingCursor';
+  
+  content.appendChild(cursor);
+  bubble.appendChild(meta);
+  bubble.appendChild(content);
+  messagesList.appendChild(bubble);
+  
+  currentBubbleContentElement = content;
+  currentCursorElement = cursor;
+  
+  scrollToTop(bubble);
+}
+
+// Scroll viewport dynamically
+function scrollToBottom() {
+  chatViewport.scrollTop = chatViewport.scrollHeight;
+}
+
+// Scroll viewport to the top of the current question/answer turn
+function scrollToTop(aiBubbleElement) {
+  setTimeout(() => {
+    const userBubbles = messagesList.querySelectorAll('.chat-bubble.user');
+    let targetBubble = null;
+    if (userBubbles.length > 0) {
+      targetBubble = userBubbles[userBubbles.length - 1];
+    } else if (aiBubbleElement) {
+      targetBubble = aiBubbleElement;
+    }
+
+    if (targetBubble) {
+      const viewportRect = chatViewport.getBoundingClientRect();
+      const bubbleRect = targetBubble.getBoundingClientRect();
+      const paddingTop = parseFloat(getComputedStyle(chatViewport).paddingTop) || 0;
+      
+      // Mathematically perfect scroll alignment to the absolute top of the container
+      chatViewport.scrollTop += (bubbleRect.top - viewportRect.top) - paddingTop;
+    } else {
+      chatViewport.scrollTop = 0;
+    }
+  }, 30);
+}
+
+// Process streaming text stream chunk
+function handleStreamChunk(text) {
+  accumulatedText += text;
+  
+  // Extract all complete words separated by whitespace (everything before the last space)
+  const lastSpaceIndex = accumulatedText.lastIndexOf(' ');
+  if (lastSpaceIndex !== -1) {
+    const completeText = accumulatedText.substring(0, lastSpaceIndex);
+    // Save partial word remainder in accumulatedText
+    accumulatedText = accumulatedText.substring(lastSpaceIndex);
+    
+    const words = completeText.split(/\s+/).filter(w => w.length > 0);
+    for (const w of words) {
+      typingQueue.push(w);
+    }
+    
+    if (!typingActive) {
+      startTypingLoop();
+    }
+  }
+}
+
+// Stream closing
+function handleStreamDone() {
+  isStreamFinished = true;
+  // Flush any final text remaining in the accumulated buffer
+  const remainingWords = accumulatedText.split(/\s+/).filter(w => w.length > 0);
+  for (const w of remainingWords) {
+    typingQueue.push(w);
+  }
+  accumulatedText = "";
+  
+  if (!typingActive) {
+    startTypingLoop();
+  }
+}
+
+// Stream error handler
+function handleStreamError(errorMsg) {
+  isStreamFinished = true;
+  typingQueue = [];
+  typingActive = false;
+  isGenerating = false;
+  
+  if (stopBtn) {
+    stopBtn.classList.add('hidden');
+  }
+
+  if (currentBubbleContentElement) {
+    currentBubbleContentElement.innerHTML = `<span style="color: var(--color-warning);">Interview Persona Error: ${errorMsg}</span>`;
+  }
+  
+  if (isListening) {
+    updateStatus('active', 'Voice Copilot Active (Listening System Audio)');
+  } else {
+    updateStatus('idle', 'Awaiting Question');
+  }
+}
+
+// Start custom pacing loop
+function startTypingLoop() {
+  if (typingActive) return;
+  typingActive = true;
+  wordCounter = 0;
+  runTypingLoop();
+}
+
+// Custom speed-pacing streaming rendering loop
+function runTypingLoop() {
+  if (typingQueue.length > 0) {
+    const word = typingQueue.shift();
+    renderNextWord(word);
+    wordCounter++;
+
+    // CUSTOM PACING LOGIC
+    let delay = 0;
+    if (wordCounter <= 30) {
+      // Phase 1: Stream the first 30 words completely instantly!
+      delay = 0; // 0ms delay
+    } else {
+      // Phase 2: Slow down to exactly 3 words per second (310ms to 350ms per word)
+      // 1000ms / 3 = ~333ms delay
+      delay = Math.floor(Math.random() * 40) + 310; // 310ms to 350ms
+      
+      // Natural clause transitions (commas, sentence endings)
+      if (/[.,!?;]$/.test(word.trim())) {
+        delay += 150; // human breath pause
+      }
+    }
+
+    setTimeout(runTypingLoop, delay);
+  } else {
+    if (isStreamFinished) {
+      // Fully complete!
+      finalizeStreamBubble();
+    } else {
+      // typingQueue empty but stream not completed, wait for more chunks
+      setTimeout(runTypingLoop, 50);
+    }
+  }
+}
+
+// Append word to DOM
+function renderNextWord(word) {
+  if (!currentBubbleContentElement || !currentCursorElement) return;
+  
+  const textNode = document.createTextNode((wordCounter === 1 ? '' : ' ') + word);
+  currentBubbleContentElement.insertBefore(textNode, currentCursorElement);
+}
+
+// Remove cursor and finalize bubble styling
+function finalizeStreamBubble() {
+  typingActive = false;
+  isGenerating = false;
+  
+  if (stopBtn) {
+    stopBtn.classList.add('hidden');
+  }
+
+  if (currentCursorElement) {
+    currentCursorElement.remove();
+  }
+  
+  // Clean up ID so new bubbles don't conflict
+  if (currentBubbleContentElement) {
+    currentBubbleContentElement.removeAttribute('id');
+  }
+  
+  currentBubbleContentElement = null;
+  currentCursorElement = null;
+  
+  if (isListening) {
+    updateStatus('active', 'Voice Copilot Active (Listening System Audio)');
+  } else {
+    updateStatus('idle', 'Awaiting Question');
+  }
+}
+
+// Toggle Voice Copilot state
+function toggleVoiceCopilot() {
+  if (isListening) {
+    stopListening();
+  } else {
+    if (!config.groqKey) {
+      alert("Please configure your Groq API Key in settings to use the Voice Copilot.");
+      settingsModal.classList.remove('hidden');
+      return;
+    }
+    startListening();
+  }
+}
+
+// Start capturing system audio loopback and monitoring volume
+async function startListening() {
+  updateStatus('searching', 'Initializing system capture...');
+  try {
+    const sourceId = await window.electronAPI.getSystemAudioSourceId();
+    if (!sourceId) {
+      throw new Error("Could not find system desktop source. Ensure your screen is active.");
+    }
+
+    console.log(`[Voice] Starting desktop loopback capture with source ID: ${sourceId}`);
+    
+    // Capture desktop stream containing system audio loopback
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        mandatory: {
+          chromeMediaSource: 'desktop',
+          chromeMediaSourceId: sourceId
+        }
+      },
+      video: {
+        mandatory: {
+          chromeMediaSource: 'desktop',
+          chromeMediaSourceId: sourceId
+        }
+      }
+    });
+
+    audioStream = stream;
+
+    // Discard video track immediately to run strictly system audio capture (zero CPU/recording overhead)
+    audioStream.getVideoTracks().forEach(track => {
+      track.stop();
+      audioStream.removeTrack(track);
+    });
+
+    const audioTracks = audioStream.getAudioTracks();
+    if (audioTracks.length === 0) {
+      throw new Error("No system audio track could be captured. Verify display audio sharing is enabled.");
+    }
+
+    console.log(`[Voice] Isolated system audio track successfully.`);
+
+    // Initialize Web Audio API Analyser
+    audioContext = new (window.AudioContext || window.webkitAudioContext)();
+    const source = audioContext.createMediaStreamSource(new MediaStream([audioTracks[0]]));
+    analyser = audioContext.createAnalyser();
+    analyser.fftSize = 512;
+    source.connect(analyser);
+
+    // Setup and start MediaRecorder
+    startNewRecorder();
+
+    isListening = true;
+    hasSpoken = false;
+    silenceStartTime = null;
+
+    // Update UI elements
+    voiceToggleBtn.classList.add('listening');
+    voiceToggleText.textContent = 'LISTENING';
+    updateStatus('active', 'Voice Copilot Active (Listening System Audio)');
+
+    // Start volume tracking loop
+    monitorAudio();
+  } catch (err) {
+    console.error("[Voice Error] Initialization failed:", err);
+    alert("Voice Copilot failed to start system audio capture:\n" + err.message + "\n\nNote: System audio loopback requires screen/display audio sharing permissions.");
+    stopListening();
+  }
+}
+
+// Spin up a fresh MediaRecorder instance for a new audio segment
+function startNewRecorder() {
+  if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+    try {
+      mediaRecorder.stop();
+    } catch (e) {}
+  }
+
+  audioChunks = [];
+  const audioTracks = audioStream.getAudioTracks();
+  
+  // MediaRecorder only records the system audio track
+  mediaRecorder = new MediaRecorder(new MediaStream([audioTracks[0]]), { mimeType: 'audio/webm' });
+
+  mediaRecorder.ondataavailable = (event) => {
+    if (event.data && event.data.size > 0) {
+      audioChunks.push(event.data);
+    }
+  };
+
+  mediaRecorder.onstop = async () => {
+    const chunksToProcess = [...audioChunks];
+    audioChunks = [];
+
+    if (chunksToProcess.length === 0) return;
+
+    const blob = new Blob(chunksToProcess, { type: 'audio/webm' });
+    if (blob.size < 1000) {
+      // Ignore tiny silent audio segments
+      return;
+    }
+
+    // Call transcription and submission flow asynchronously
+    transcribeAndQuery(blob);
+  };
+
+  mediaRecorder.start();
+  console.log("[Voice] Audio chunk recorder started.");
+}
+
+// Stop capturing and clean up audio resources
+function stopListening() {
+  isListening = false;
+  
+  if (animationFrameId) {
+    cancelAnimationFrame(animationFrameId);
+    animationFrameId = null;
+  }
+
+  if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+    try {
+      mediaRecorder.stop();
+    } catch (e) {}
+  }
+  mediaRecorder = null;
+
+  if (audioContext) {
+    try {
+      audioContext.close();
+    } catch (e) {}
+    audioContext = null;
+  }
+
+  if (audioStream) {
+    audioStream.getTracks().forEach(track => track.stop());
+    audioStream = null;
+  }
+
+  analyser = null;
+  audioChunks = [];
+  hasSpoken = false;
+  silenceStartTime = null;
+  sustainedSpeechStart = null;
+
+  // Restore Voice button defaults
+  voiceToggleBtn.classList.remove('listening');
+  voiceToggleText.textContent = 'LISTEN';
+  voiceToggleDot.style.transform = 'scale(1)';
+  voiceToggleDot.style.boxShadow = 'none';
+
+  updateStatus('idle', 'Awaiting Question');
+  console.log("[Voice] Voice Copilot deactivated.");
+}
+
+// Real-time loop analyzing RMS volume and detecting 0.5s silence
+function monitorAudio() {
+  if (!isListening || !analyser) return;
+
+  const bufferLength = analyser.frequencyBinCount;
+  const dataArray = new Float32Array(bufferLength);
+  analyser.getFloatTimeDomainData(dataArray);
+
+  // Compute Root Mean Square (RMS) amplitude
+  let sumSquares = 0.0;
+  for (let i = 0; i < bufferLength; i++) {
+    sumSquares += dataArray[i] * dataArray[i];
+  }
+  const rms = Math.sqrt(sumSquares / bufferLength);
+
+  // Animate the voice toggle dot based on audio volume
+  updateVisualAudioIndicator(rms);
+
+  // Silence and Speech Detection
+  if (rms >= SILENCE_THRESHOLD) {
+    // Implement sustained speech tracking (250ms debounce) for AI interruption
+    if (sustainedSpeechStart === null) {
+      sustainedSpeechStart = Date.now();
+    } else {
+      const speechDuration = Date.now() - sustainedSpeechStart;
+      if (speechDuration >= 250) {
+        if (typingActive || currentBubbleContentElement) {
+          console.log(`[Voice] Interrupted by sustained speech of ${speechDuration}ms`);
+          abortGeneration();
+        }
+      }
+    }
+
+    if (!hasSpoken) {
+      console.log("[Voice] System speech detected!");
+      hasSpoken = true;
+    }
+    silenceStartTime = null; // Clear timer when speech is actively running
+  } else {
+    sustainedSpeechStart = null; // Clear sustained speech timer on silence
+    // Volume is below speech threshold (silence detected)
+    if (hasSpoken) {
+      if (silenceStartTime === null) {
+        silenceStartTime = Date.now();
+      } else {
+        const elapsed = Date.now() - silenceStartTime;
+        if (elapsed >= SILENCE_DURATION) {
+          console.log("[Voice] 1.5 seconds of system silence met. Submitting question...");
+          hasSpoken = false;
+          silenceStartTime = null;
+
+          // Stop recorder to trigger transcription onstop
+          if (mediaRecorder && mediaRecorder.state === 'recording') {
+            mediaRecorder.stop();
+            // Instantly start new recorder to avoid any gap in the conversation
+            startNewRecorder();
+          }
+        }
+      }
+    }
+  }
+
+  // Continue recursive animation loop
+  animationFrameId = requestAnimationFrame(monitorAudio);
+}
+
+// Dynamic micro-animation for the voice button dot
+function updateVisualAudioIndicator(rms) {
+  if (!voiceToggleDot) return;
+
+  // Scale dot exponentially based on RMS volume
+  const scale = 1 + Math.min(rms * 18, 1.8);
+  voiceToggleDot.style.transform = `scale(${scale})`;
+
+  // Pulsing neon-green shadow matching volume amplitude
+  const glowRadius = Math.min(rms * 45, 22);
+  voiceToggleDot.style.boxShadow = `0 0 ${glowRadius}px rgba(16, 185, 129, 0.8)`;
+}
+
+// Transcribe the captured audio buffer and query the copilot pipeline
+async function transcribeAndQuery(blob) {
+  // If AI is currently typing a response, don't interrupt with a new question
+  if (typingActive) {
+    console.log("[Voice] Blocked auto-submit: AI is currently streaming an answer.");
+    return;
+  }
+
+  updateStatus('searching', 'Transcribing speaker...');
+  try {
+    const arrayBuffer = await blob.arrayBuffer();
+    const result = await window.electronAPI.transcribeAudio(arrayBuffer, config.groqKey);
+
+    if (result.success && result.text && result.text.trim().length > 1) {
+      const text = result.text.trim();
+      
+      // Clean and normalize text for checks
+      const normalized = text.toLowerCase().replace(/[.,\/#!$%\^&\*;:{}=\-_`~()?]/g, "").trim();
+      
+      // Common Whisper silence hallucinations & polite filler phrases
+      const hallucinations = [
+        "thank you",
+        "thank you very much",
+        "thank you for watching",
+        "bye",
+        "you"
+      ];
+      
+      if (hallucinations.includes(normalized)) {
+        console.log(`[Voice] Discarded hallucinated/filler text: "${text}"`);
+        updateStatus('active', 'Voice Copilot Active (Listening)');
+        return;
+      }
+
+      console.log(`[Voice] Transcribed Text: "${text}"`);
+
+      // Write text into input and trigger our full autonomous search & completion pipeline!
+      questionInput.value = text;
+      autoResizeInput();
+      submitQuestion();
+    } else {
+      console.log("[Voice] Segment silent or empty transcription.");
+      updateStatus('active', 'Voice Copilot Active (Listening)');
+    }
+  } catch (err) {
+    console.error("[Voice] Transcription trigger failed:", err);
+    updateStatus('active', 'Voice Copilot Active (Listening)');
+  }
+}
+
+// Abort active AI response generation cleanly (supports interruption)
+function abortGeneration() {
+  console.log("[Voice] Interrupting active AI response generation...");
+
+  isGenerating = false;
+
+  // Abort ongoing fetch request
+  if (currentAbortController) {
+    currentAbortController.abort();
+    currentAbortController = null;
+  }
+
+  // Stop stream listener and frontend typist pacing
+  typingQueue = [];
+  isStreamFinished = true;
+  typingActive = false;
+
+  // Securely clean up any ongoing stream listener
+  window.electronAPI.removeListeners();
+
+  // Hide the stop button
+  if (stopBtn) {
+    stopBtn.classList.add('hidden');
+  }
+
+  // Remove cursor
+  if (currentCursorElement) {
+    currentCursorElement.remove();
+  }
+
+  // Append visual indicator for the interruption to the bubble
+  if (currentBubbleContentElement) {
+    const interruptNode = document.createElement('span');
+    interruptNode.style.color = 'var(--color-text-dark)';
+    interruptNode.style.fontSize = '0.8rem';
+    interruptNode.style.fontStyle = 'italic';
+    interruptNode.style.marginLeft = '0.5rem';
+    interruptNode.textContent = ' (Interrupted)';
+    currentBubbleContentElement.appendChild(interruptNode);
+
+    // Clean up bubble references so subsequent answers print in new cards
+    currentBubbleContentElement.removeAttribute('id');
+  }
+
+  currentBubbleContentElement = null;
+  currentCursorElement = null;
+
+  // Restart media recorder to discard old audio captured during generation
+  if (isListening && mediaRecorder) {
+    console.log("[Voice] Restarting recorder after manual stop to discard old audio...");
+    mediaRecorder.onstop = null;
+    try {
+      mediaRecorder.stop();
+    } catch (e) {}
+    hasSpoken = false;
+    silenceStartTime = null;
+    sustainedSpeechStart = null;
+    startNewRecorder();
+  }
+
+  if (isListening) {
+    updateStatus('active', 'Voice Copilot Active (Listening System Audio)');
+  } else {
+    updateStatus('idle', 'Awaiting Question');
+  }
+}
+
+
+
+
+
+

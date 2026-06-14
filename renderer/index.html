@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Interview Candidate AI Browser Agent</title>
+  <!-- Modern Premium Typography -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800&family=Plus+Jakarta+Sans:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app-container">
+    <!-- Top Glowing Header -->
+    <header class="app-header">
+      <button class="voice-toggle-btn" id="voiceToggleBtn" title="Toggle Voice Copilot">
+        <span class="voice-dot" id="voiceToggleDot"></span>
+        <span class="voice-icon">🎙️</span>
+        <span class="voice-text" id="voiceToggleText">LISTEN</span>
+      </button>
+
+      <button class="settings-btn" id="openSettingsBtn" title="Configuration">
+        <svg viewBox="0 0 24 24" width="20" height="20">
+          <path fill="currentColor" d="M19.14,12.94c0.04-0.3,0.06-0.61,0.06-0.94c0-0.32-0.02-0.64-0.07-0.94l2.03-1.58c0.18-0.14,0.23-0.41,0.12-0.61 l-1.92-3.32c-0.12-0.22-0.37-0.29-0.59-0.22l-2.39,0.96c-0.5-0.38-1.03-0.7-1.62-0.94L14.4,2.81c-0.04-0.24-0.24-0.41-0.48-0.41 h-3.84c-0.24,0-0.43,0.17-0.47,0.41L9.25,5.35C8.66,5.59,8.12,5.92,7.63,6.29L5.24,5.33c-0.22-0.08-0.47,0-0.59,0.22L2.74,8.87 C2.62,9.08,2.66,9.34,2.86,9.48l2.03,1.58C4.84,11.36,4.8,11.69,4.8,12s0.04,0.64,0.07,0.94l-2.03,1.58 c-0.18,0.14-0.23,0.41-0.12,0.61l1.92,3.32c0.12,0.22,0.37,0.29,0.59,0.22l2.39-0.96c0.5,0.38,1.03,0.7,1.62,0.94l0.36,2.54 c0.05,0.24,0.24,0.41,0.48,0.41h3.84c0.24,0,0.44-0.17,0.47-0.41l0.36-2.54c0.59-0.24,1.13-0.56,1.62-0.94l2.39,0.96 c0.22,0.08,0.47,0,0.59-0.22l1.92-3.32c0.12-0.22,0.07-0.47-0.12-0.61L19.14,12.94z M12,15.6c-1.98,0-3.6-1.62-3.6-3.6 s1.62-3.6,3.6-3.6s3.6,1.62,3.6,3.6S13.98,15.6,12,15.6z"></path>
+        </svg>
+      </button>
+    </header>
+
+    <!-- Main Workspace Layout -->
+    <main class="app-workspace">
+      <!-- Left Column: Chat Area -->
+      <section class="workspace-chat">
+        <div class="chat-viewport" id="chatViewport">
+          <div class="welcome-card" id="welcomeCard">
+            <div class="welcome-badge">NVIDIA NIM ACTIVATED</div>
+            <h2>Welcome, Interviewer.</h2>
+            <p>I am your candidate today. Ask me any question, and I will search the web for the latest information and present a highly focused, professional technical response directly in full sentences, powered exclusively by NVIDIA NIM.</p>
+            <div class="quick-prompts">
+              <button class="quick-prompt-btn" data-question="What is the latest status of the Artemis space program as of this month?">🚀 Artemis Program Update</button>
+              <button class="quick-prompt-btn" data-question="Explain the impact of the latest AI models released in 2026 on software development.">💻 AI in Software 2026</button>
+              <button class="quick-prompt-btn" data-question="What are the key macroeconomic indicators affecting global tech hiring right now?">📈 Tech Hiring Markets</button>
+            </div>
+          </div>
+          
+          <!-- Dynamic Message Containers go here -->
+          <div class="messages-list" id="messagesList"></div>
+        </div>
+
+        <!-- Input Bar with glowing highlights -->
+        <div class="chat-input-container">
+          <div class="input-glow-bar"></div>
+          <textarea class="chat-input" id="questionInput" placeholder="System audio transcript will appear here..." rows="1" readonly></textarea>
+          <button class="stop-btn hidden" id="stopBtn" title="Stop Generation">
+            <span class="stop-icon">■</span> STOP
+          </button>
+        </div>
+      </section>
+
+      <!-- Sidebar is removed from DOM to simplify UI layout -->
+    </main>
+
+    <!-- Configuration Modal (Settings) -->
+    <div class="modal-overlay hidden" id="settingsModal">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h2>Configuration Panel</h2>
+          <button class="close-btn" id="closeSettingsBtn">&times;</button>
+        </div>
+        <div class="modal-body">
+          <!-- NVIDIA NIM Settings -->
+          <div class="form-group">
+            <label for="nimKey">NVIDIA NIM API Key</label>
+            <input type="password" class="form-input" id="nimKey" placeholder="nvapi-...">
+            <small class="form-help">Get a free developer API key from the <a href="https://build.nvidia.com/" target="_blank" class="external-link">NVIDIA Build Catalog</a>.</small>
+          </div>
+          <div class="form-group">
+            <label for="nimModel">NVIDIA NIM Model</label>
+            <input type="text" class="form-input" id="nimModel" value="meta/llama-3.1-8b-instruct" placeholder="e.g. meta/llama-3.1-8b-instruct">
+            <small class="form-help">Ensure you utilize the exact model identifier from the catalog.</small>
+          </div>
+          <div class="form-group">
+            <label for="groqKey">Groq API Key (Voice Transcriptions)</label>
+            <input type="password" class="form-input" id="groqKey" placeholder="gsk_...">
+            <small class="form-help">Get a free Groq API Key from <a href="https://console.groq.com/" target="_blank" class="external-link">Groq Console</a> for Whisper transcriptions.</small>
+          </div>
+          
+          <!-- Web Search Settings Toggle -->
+          <div class="form-group row">
+            <div class="toggle-container">
+              <label class="switch">
+                <input type="checkbox" id="searchToggle" checked>
+                <span class="slider round"></span>
+              </label>
+              <span class="toggle-label">Auto Web Search (DuckDuckGo Scraper)</span>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn btn-secondary" id="cancelSettingsBtn">Cancel</button>
+          <button class="btn btn-primary" id="saveSettingsBtn">Apply Configurations</button>
+        </div>
+      </div>
+    </div>
+  </div>
+  <script src="index.js"></script>
+</body>
+</html>
+

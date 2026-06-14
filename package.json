@@ -1,0 +1,30 @@
+{
+  "name": "browser-agent",
+  "version": "1.0.0",
+  "description": "An Electron desktop app that acts as an AI interview candidate with web search integration",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder"
+  },
+  "build": {
+    "appId": "com.antigravity.browseragent",
+    "productName": "BrowserAgent",
+    "directories": {
+      "output": "dist"
+    },
+    "win": {
+      "target": "nsis"
+    }
+  },
+  "keywords": [],
+  "author": "Antigravity",
+  "license": "MIT",
+  "dependencies": {
+    "cheerio": "^1.0.0-rc.12"
+  },
+  "devDependencies": {
+    "electron": "^30.0.0",
+    "electron-builder": "^26.15.3"
+  }
+}
