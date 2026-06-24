@@ -100,7 +100,7 @@ function setupEventListeners() {
 
   // Buttons
   openSettingsBtn.addEventListener('click', () => settingsModal.classList.remove('hidden'));
-  
+
   const closeModal = () => settingsModal.classList.add('hidden');
   closeSettingsBtn.addEventListener('click', closeModal);
   cancelSettingsBtn.addEventListener('click', closeModal);
@@ -114,7 +114,7 @@ function setupEventListeners() {
 
     localStorage.setItem('candidate_ai_config', JSON.stringify(config));
     closeModal();
-    
+
     // Quick success effect on status glow
     updateStatus('active', 'Configurations Saved');
     setTimeout(() => updateStatus('idle', 'Awaiting Question'), 1200);
@@ -162,9 +162,10 @@ function updateStatus(state, text) {
 
 // Helper to classify follow-up questions
 async function classifyFollowUp(newQuery) {
+  console.log("Classifying follow-up for query: ");
   if (sessionState.chatHistory.length === 0) return 'new';
   if (!config.groqKey) return 'new';
-  
+
   try {
     const url = 'https://api.groq.com/openai/v1/chat/completions';
     const response = await fetch(url, {
@@ -202,6 +203,7 @@ Reply ONLY with "new" or "follow-up". Do not include any other text.`
     if (response.ok) {
       const json = await response.json();
       const res = json.choices?.[0]?.message?.content?.trim()?.toLowerCase() || "";
+      console.log("Query classified as: ", res);
       if (res.includes('follow-up')) return 'follow-up';
     }
   } catch (e) {
@@ -274,11 +276,11 @@ async function streamGroqChatCompletionsFromPayload(payload, onDoneCallback) {
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
-    
+
     // Clear and prepare AI bubble
     accumulatedText = '';
     typingQueue = [];
-    typingActive = false;
+    typingActive = true; // Set to true as we are starting generation output
     isStreamFinished = false;
 
     while (true) {
@@ -287,7 +289,7 @@ async function streamGroqChatCompletionsFromPayload(payload, onDoneCallback) {
 
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split('\n');
-      
+
       for (let i = 0; i < lines.length - 1; i++) {
         const line = lines[i].trim();
         if (line.startsWith('data: ')) {
@@ -299,12 +301,12 @@ async function streamGroqChatCompletionsFromPayload(payload, onDoneCallback) {
             if (text) {
               handleStreamChunk(text);
             }
-          } catch (e) {}
+          } catch (e) { }
         }
       }
       buffer = lines[lines.length - 1];
     }
-    
+
     // Flush remaining lines
     const remainingLines = buffer.split('\n');
     for (let line of remainingLines) {
@@ -315,20 +317,15 @@ async function streamGroqChatCompletionsFromPayload(payload, onDoneCallback) {
             const json = JSON.parse(dataStr);
             const text = json.choices?.[0]?.delta?.content;
             if (text) handleStreamChunk(text);
-          } catch (e) {}
+          } catch (e) { }
         }
       }
     }
-    
+
     handleStreamDone();
     
-    // Wait until typing pacing finishes completely
-    const checkTypingFinished = setInterval(() => {
-      if (!typingActive) {
-        clearInterval(checkTypingFinished);
-        if (onDoneCallback) onDoneCallback();
-      }
-    }, 100);
+    // Call the callback immediately since there is no artificial pacing delay
+    if (onDoneCallback) onDoneCallback();
 
   } catch (err) {
     if (err.name === 'AbortError' || err.message?.includes('aborted')) {
@@ -454,10 +451,10 @@ async function processNewQuestion(query) {
           searchBadge.textContent = 'COMPLETED';
         }
         renderSearchResults(searchResults);
-        
+
         // Build textual search context for prompt
-        currentSearchContext = searchResults.map((r, i) => 
-          `[Result ${i+1}] Title: ${r.title}\nUrl: ${r.url}\nContext: ${r.snippet}`
+        currentSearchContext = searchResults.map((r, i) =>
+          `[Result ${i + 1}] Title: ${r.title}\nUrl: ${r.url}\nContext: ${r.snippet}`
         ).join('\n\n');
       } else {
         if (searchBadge) {
@@ -496,7 +493,7 @@ async function processNewQuestion(query) {
   updateStatus('active', 'Generating Answer...');
   appendAIMessageContainer();
 
-  const searchPromptSection = currentSearchContext ? 
+  const searchPromptSection = currentSearchContext ?
     `Use the factual web search results below to formulate a direct and comprehensive answer:
 \n--- LATEST WEB INTELLIGENCE ---\n${currentSearchContext}\n--------------------------------` : '';
 
@@ -534,21 +531,21 @@ function renderSearchResults(results) {
   results.forEach(res => {
     const card = document.createElement('div');
     card.className = 'search-result-card';
-    
+
     const title = document.createElement('div');
     title.className = 'result-title';
     title.textContent = res.title;
-    
+
     const snippet = document.createElement('div');
     snippet.className = 'result-snippet';
     snippet.textContent = res.snippet;
-    
+
     const link = document.createElement('a');
     link.className = 'result-link';
     link.href = res.url;
     link.textContent = res.url;
     link.target = '_blank';
-    
+
     card.appendChild(title);
     card.appendChild(snippet);
     card.appendChild(link);
@@ -560,15 +557,15 @@ function renderSearchResults(results) {
 function appendUserMessage(text) {
   const bubble = document.createElement('div');
   bubble.className = 'chat-bubble user';
-  
+
   const meta = document.createElement('div');
   meta.className = 'bubble-meta';
   meta.textContent = 'Interviewer';
-  
+
   const content = document.createElement('div');
   content.className = 'bubble-content';
   content.textContent = text;
-  
+
   bubble.appendChild(meta);
   bubble.appendChild(content);
   messagesList.appendChild(bubble);
@@ -579,27 +576,27 @@ function appendUserMessage(text) {
 function appendAIMessageContainer() {
   const bubble = document.createElement('div');
   bubble.className = 'chat-bubble ai';
-  
+
   const meta = document.createElement('div');
   meta.className = 'bubble-meta';
   meta.textContent = 'Candidate';
-  
+
   const content = document.createElement('div');
   content.className = 'bubble-content';
   content.id = 'streamingContent';
-  
+
   const cursor = document.createElement('span');
   cursor.className = 'stream-cursor';
   cursor.id = 'streamingCursor';
-  
+
   content.appendChild(cursor);
   bubble.appendChild(meta);
   bubble.appendChild(content);
   messagesList.appendChild(bubble);
-  
+
   currentBubbleContentElement = content;
   currentCursorElement = cursor;
-  
+
   scrollToTop(bubble);
 }
 
@@ -623,7 +620,7 @@ function scrollToTop(aiBubbleElement) {
       const viewportRect = chatViewport.getBoundingClientRect();
       const bubbleRect = targetBubble.getBoundingClientRect();
       const paddingTop = parseFloat(getComputedStyle(chatViewport).paddingTop) || 0;
-      
+
       // Mathematically perfect scroll alignment to the absolute top of the container
       chatViewport.scrollTop += (bubbleRect.top - viewportRect.top) - paddingTop;
     } else {
@@ -633,40 +630,19 @@ function scrollToTop(aiBubbleElement) {
 }
 
 // Process streaming text stream chunk
+// We append incoming text chunks directly to the DOM as they arrive for instant rendering.
 function handleStreamChunk(text) {
-  accumulatedText += text;
-  
-  // Extract all complete words separated by whitespace (everything before the last space)
-  const lastSpaceIndex = accumulatedText.lastIndexOf(' ');
-  if (lastSpaceIndex !== -1) {
-    const completeText = accumulatedText.substring(0, lastSpaceIndex);
-    // Save partial word remainder in accumulatedText
-    accumulatedText = accumulatedText.substring(lastSpaceIndex);
-    
-    const words = completeText.split(/\s+/).filter(w => w.length > 0);
-    for (const w of words) {
-      typingQueue.push(w);
-    }
-    
-    if (!typingActive) {
-      startTypingLoop();
-    }
+  if (currentBubbleContentElement && currentCursorElement) {
+    const textNode = document.createTextNode(text);
+    currentBubbleContentElement.insertBefore(textNode, currentCursorElement);
   }
 }
 
 // Stream closing
+// Since there's no artificial pacing queue, we finalize the response bubble immediately.
 function handleStreamDone() {
   isStreamFinished = true;
-  // Flush any final text remaining in the accumulated buffer
-  const remainingWords = accumulatedText.split(/\s+/).filter(w => w.length > 0);
-  for (const w of remainingWords) {
-    typingQueue.push(w);
-  }
-  accumulatedText = "";
-  
-  if (!typingActive) {
-    startTypingLoop();
-  }
+  finalizeStreamBubble();
 }
 
 // Stream error handler
@@ -675,7 +651,7 @@ function handleStreamError(errorMsg) {
   typingQueue = [];
   typingActive = false;
   isGenerating = false;
-  
+
   if (stopBtn) {
     stopBtn.classList.add('hidden');
   }
@@ -683,7 +659,7 @@ function handleStreamError(errorMsg) {
   if (currentBubbleContentElement) {
     currentBubbleContentElement.innerHTML = `<span style="color: var(--color-warning);">Interview Persona Error: ${errorMsg}</span>`;
   }
-  
+
   if (isListening) {
     updateStatus('active', 'Voice Copilot Active (Listening System Audio)');
   } else {
@@ -691,62 +667,11 @@ function handleStreamError(errorMsg) {
   }
 }
 
-// Start custom pacing loop
-function startTypingLoop() {
-  if (typingActive) return;
-  typingActive = true;
-  wordCounter = 0;
-  runTypingLoop();
-}
-
-// Custom speed-pacing streaming rendering loop
-function runTypingLoop() {
-  if (typingQueue.length > 0) {
-    const word = typingQueue.shift();
-    renderNextWord(word);
-    wordCounter++;
-
-    // CUSTOM PACING LOGIC
-    let delay = 0;
-    if (wordCounter <= 30) {
-      // Phase 1: Stream the first 30 words completely instantly!
-      delay = 0; // 0ms delay
-    } else {
-      // Phase 2: Slow down to exactly 3 words per second (310ms to 350ms per word)
-      // 1000ms / 3 = ~333ms delay
-      delay = Math.floor(Math.random() * 40) + 310; // 310ms to 350ms
-      
-      // Natural clause transitions (commas, sentence endings)
-      if (/[.,!?;]$/.test(word.trim())) {
-        delay += 150; // human breath pause
-      }
-    }
-
-    setTimeout(runTypingLoop, delay);
-  } else {
-    if (isStreamFinished) {
-      // Fully complete!
-      finalizeStreamBubble();
-    } else {
-      // typingQueue empty but stream not completed, wait for more chunks
-      setTimeout(runTypingLoop, 50);
-    }
-  }
-}
-
-// Append word to DOM
-function renderNextWord(word) {
-  if (!currentBubbleContentElement || !currentCursorElement) return;
-  
-  const textNode = document.createTextNode((wordCounter === 1 ? '' : ' ') + word);
-  currentBubbleContentElement.insertBefore(textNode, currentCursorElement);
-}
-
 // Remove cursor and finalize bubble styling
 function finalizeStreamBubble() {
   typingActive = false;
   isGenerating = false;
-  
+
   if (stopBtn) {
     stopBtn.classList.add('hidden');
   }
@@ -754,15 +679,15 @@ function finalizeStreamBubble() {
   if (currentCursorElement) {
     currentCursorElement.remove();
   }
-  
+
   // Clean up ID so new bubbles don't conflict
   if (currentBubbleContentElement) {
     currentBubbleContentElement.removeAttribute('id');
   }
-  
+
   currentBubbleContentElement = null;
   currentCursorElement = null;
-  
+
   if (isListening) {
     updateStatus('active', 'Voice Copilot Active (Listening System Audio)');
   } else {
@@ -794,7 +719,7 @@ async function startListening() {
     }
 
     console.log(`[Voice] Starting desktop loopback capture with source ID: ${sourceId}`);
-    
+
     // Capture desktop stream containing system audio loopback
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
@@ -859,12 +784,12 @@ function startNewRecorder() {
   if (mediaRecorder && mediaRecorder.state !== 'inactive') {
     try {
       mediaRecorder.stop();
-    } catch (e) {}
+    } catch (e) { }
   }
 
   audioChunks = [];
   const audioTracks = audioStream.getAudioTracks();
-  
+
   // MediaRecorder only records the system audio track
   mediaRecorder = new MediaRecorder(new MediaStream([audioTracks[0]]), { mimeType: 'audio/webm' });
 
@@ -897,7 +822,7 @@ function startNewRecorder() {
 // Stop capturing and clean up audio resources
 function stopListening() {
   isListening = false;
-  
+
   if (animationFrameId) {
     cancelAnimationFrame(animationFrameId);
     animationFrameId = null;
@@ -906,14 +831,14 @@ function stopListening() {
   if (mediaRecorder && mediaRecorder.state !== 'inactive') {
     try {
       mediaRecorder.stop();
-    } catch (e) {}
+    } catch (e) { }
   }
   mediaRecorder = null;
 
   if (audioContext) {
     try {
       audioContext.close();
-    } catch (e) {}
+    } catch (e) { }
     audioContext = null;
   }
 
@@ -958,15 +883,16 @@ function monitorAudio() {
 
   // Silence and Speech Detection
   if (rms >= SILENCE_THRESHOLD) {
-    // Implement sustained speech tracking (250ms debounce) for AI interruption
+    // We no longer abort immediately on speech detection here.
+    // Instead, we let the speech finish, transcribe it first, and check if it
+    // is a filler phrase (like "OK", "Hmm") or a valid new query in transcribeAndQuery().
     if (sustainedSpeechStart === null) {
       sustainedSpeechStart = Date.now();
     } else {
       const speechDuration = Date.now() - sustainedSpeechStart;
       if (speechDuration >= 250) {
-        if (typingActive || currentBubbleContentElement) {
-          console.log(`[Voice] Interrupted by sustained speech of ${speechDuration}ms`);
-          abortGeneration();
+        if (!hasSpoken) {
+          console.log(`[Voice] Sustained speech detected (${speechDuration}ms)`);
         }
       }
     }
@@ -1019,11 +945,8 @@ function updateVisualAudioIndicator(rms) {
 
 // Transcribe the captured audio buffer and query the copilot pipeline
 async function transcribeAndQuery(blob) {
-  // If AI is currently typing a response, don't interrupt with a new question
-  if (typingActive) {
-    console.log("[Voice] Blocked auto-submit: AI is currently streaming an answer.");
-    return;
-  }
+  // Note: We no longer block at the start of transcription if the AI is generating.
+  // Instead, we always run the transcription, then check if the text is a valid query or just filler.
 
   updateStatus('searching', 'Transcribing speaker...');
   try {
@@ -1032,23 +955,59 @@ async function transcribeAndQuery(blob) {
 
     if (result.success && result.text && result.text.trim().length > 1) {
       const text = result.text.trim();
-      
-      // Clean and normalize text for checks
+
+      // Clean and normalize text for comparison checks (lowercase, strip punctuation)
       const normalized = text.toLowerCase().replace(/[.,\/#!$%\^&\*;:{}=\-_`~()?]/g, "").trim();
-      
-      // Common Whisper silence hallucinations & polite filler phrases
-      const hallucinations = [
+
+      // Ignored filler phrases, pleasantries, or Whisper silence hallucinations.
+      // If these occur during generation, we ignore them to avoid disrupting the flow.
+      // If they occur while idle, we discard them instead of submitting an empty search query.
+      const fillerPhrases = [
+        "ok",
+        "okay",
+        "hmm",
+        "mhm",
+        "uh-huh",
+        "um",
         "thank you",
+        "thanks",
+        "thankyou",
         "thank you very much",
         "thank you for watching",
         "bye",
         "you"
       ];
-      
-      if (hallucinations.includes(normalized)) {
-        console.log(`[Voice] Discarded hallucinated/filler text: "${text}"`);
-        updateStatus('active', 'Voice Copilot Active (Listening)');
-        return;
+
+      const isFiller = fillerPhrases.includes(normalized);
+
+      // Check if the AI is currently actively typing or generating a response.
+      if (typingActive || isGenerating) {
+        if (isFiller) {
+          console.log(`[Voice] Ignored filler speech during generation: "${text}"`);
+          // Restore the correct status message
+          if (isListening) {
+            updateStatus('active', 'Voice Copilot Active (Listening System Audio)');
+          } else {
+            updateStatus('idle', 'Awaiting Question');
+          }
+          return;
+        } else {
+          console.log(`[Voice] Valid query received during generation: "${text}". Interrupting active generation.`);
+          // Stop current response generation immediately.
+          // We pass false to shouldRestartRecorder because the recorder swap has already occurred during silence detection.
+          abortGeneration(false);
+        }
+      } else {
+        // AI is idle. We discard filler/hallucinations to avoid starting a search query for them.
+        if (isFiller) {
+          console.log(`[Voice] Discarded filler/hallucination text while idle: "${text}"`);
+          if (isListening) {
+            updateStatus('active', 'Voice Copilot Active (Listening System Audio)');
+          } else {
+            updateStatus('idle', 'Awaiting Question');
+          }
+          return;
+        }
       }
 
       console.log(`[Voice] Transcribed Text: "${text}"`);
@@ -1059,16 +1018,28 @@ async function transcribeAndQuery(blob) {
       submitQuestion();
     } else {
       console.log("[Voice] Segment silent or empty transcription.");
-      updateStatus('active', 'Voice Copilot Active (Listening)');
+      // Restore status state
+      if (isListening) {
+        updateStatus('active', 'Voice Copilot Active (Listening System Audio)');
+      } else {
+        updateStatus('idle', 'Awaiting Question');
+      }
     }
   } catch (err) {
     console.error("[Voice] Transcription trigger failed:", err);
-    updateStatus('active', 'Voice Copilot Active (Listening)');
+    if (isListening) {
+      updateStatus('active', 'Voice Copilot Active (Listening System Audio)');
+    } else {
+      updateStatus('idle', 'Awaiting Question');
+    }
   }
 }
 
 // Abort active AI response generation cleanly (supports interruption)
-function abortGeneration() {
+// We add a shouldRestartRecorder flag (defaulting to true) so that when we interrupt
+// after a user has finished speaking and the recorder has already swapped, we don't
+// unnecessarily kill and recreate the recorder which could disrupt continuous capture.
+function abortGeneration(shouldRestartRecorder = true) {
   console.log("[Voice] Interrupting active AI response generation...");
 
   isGenerating = false;
@@ -1114,13 +1085,15 @@ function abortGeneration() {
   currentBubbleContentElement = null;
   currentCursorElement = null;
 
-  // Restart media recorder to discard old audio captured during generation
-  if (isListening && mediaRecorder) {
+  // Restart media recorder to discard old audio captured during generation.
+  // We only do this if shouldRestartRecorder is true (e.g. manual stop click or immediate noise interruption).
+  // If we're calling this after transcribing a spoken segment, the recorder was already swapped during silence detection.
+  if (shouldRestartRecorder && isListening && mediaRecorder) {
     console.log("[Voice] Restarting recorder after manual stop to discard old audio...");
     mediaRecorder.onstop = null;
     try {
       mediaRecorder.stop();
-    } catch (e) {}
+    } catch (e) { }
     hasSpoken = false;
     silenceStartTime = null;
     sustainedSpeechStart = null;
