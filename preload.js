@@ -4,6 +4,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Method to invoke search in main process
   searchWeb: (query) => ipcRenderer.invoke('search-web', query),
 
+  // Method to invoke local vector search in main process for parallel RAG search
+  retrieveLocal: (query, config) => ipcRenderer.invoke('retrieve-local', { query, config }),
+
   // Method to trigger AI completion
   askAI: (prompt, config) => ipcRenderer.send('ask-ai', { prompt, config }),
 

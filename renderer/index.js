@@ -323,7 +323,7 @@ async function streamGroqChatCompletionsFromPayload(payload, onDoneCallback) {
     }
 
     handleStreamDone();
-    
+
     // Call the callback immediately since there is no artificial pacing delay
     if (onDoneCallback) onDoneCallback();
 
@@ -954,7 +954,32 @@ async function transcribeAndQuery(blob) {
     const result = await window.electronAPI.transcribeAudio(arrayBuffer, config.groqKey);
 
     if (result.success && result.text && result.text.trim().length > 1) {
-      const text = result.text.trim();
+      // Why: We need to trim "Thank you" from the start and end of the transcription because the voice copilot 
+      // often captures conversational pleasantries or Whisper silence hallucinations that shouldn't pollute retrieval or search queries.
+      let cleanedText = result.text.trim();
+      let prevText;
+      // Why: We iteratively trim all leading/trailing instances of "Thank you" or "thankyou" using a loop
+      // to handle cases where Whisper hallucinates or repeats the phrase multiple times consecutively.
+      do {
+        prevText = cleanedText;
+        cleanedText = cleanedText.replace(/^\s*thank\s*you\b[\s,.]*/gi, '');
+        cleanedText = cleanedText.replace(/[\s,.]*\bthank\s*you\b[\s,.]*$/gi, '');
+        cleanedText = cleanedText.trim();
+      } while (cleanedText !== prevText);
+
+      // Why: If the text is empty after trimming "Thank you", it means the transcription only contained this pleasantry.
+      // We should discard it early and restore the listening status to prevent executing empty queries.
+      if (cleanedText.length === 0) {
+        console.log("[Voice] Discarded transcription that only contained 'Thank you'.");
+        if (isListening) {
+          updateStatus('active', 'Voice Copilot Active (Listening System Audio)');
+        } else {
+          updateStatus('idle', 'Awaiting Question');
+        }
+        return;
+      }
+
+      const text = cleanedText;
 
       // Clean and normalize text for comparison checks (lowercase, strip punctuation)
       const normalized = text.toLowerCase().replace(/[.,\/#!$%\^&\*;:{}=\-_`~()?]/g, "").trim();
@@ -970,6 +995,7 @@ async function transcribeAndQuery(blob) {
         "uh-huh",
         "um",
         "thank you",
+        "Thank you",
         "thanks",
         "thankyou",
         "thank you very much",

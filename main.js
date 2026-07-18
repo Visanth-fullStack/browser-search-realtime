@@ -219,3 +219,10 @@ ipcMain.handle('transcribe-audio', async (event, { arrayBuffer, groqKey }) => {
 
 
 
+// Load local semantic search retrieval module for parallel search capabilities
+require('./main-retrieval.js');
+
+
+
+
+
