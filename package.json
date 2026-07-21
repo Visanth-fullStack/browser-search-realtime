@@ -15,6 +15,9 @@
     },
     "win": {
       "target": "nsis"
+    },
+    "nsis": {
+      "createDesktopShortcut": "always"
     }
   },
   "keywords": [],

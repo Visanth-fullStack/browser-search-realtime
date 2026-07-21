@@ -19,6 +19,7 @@ const saveSettingsBtn = document.getElementById('saveSettingsBtn');
 const nimKey = document.getElementById('nimKey');
 const nimModel = document.getElementById('nimModel');
 const groqKey = document.getElementById('groqKey');
+const groqModel = document.getElementById('groqModel');
 const searchToggle = document.getElementById('searchToggle');
 
 // Voice DOM Elements
@@ -32,6 +33,7 @@ let config = {
   nimKey: '',
   nimModel: 'meta/llama-3.1-8b-instruct',
   groqKey: '',
+  groqModel: 'llama-3.3-70b-versatile',
   searchEnabled: true
 };
 let currentAbortController = null;
@@ -90,6 +92,7 @@ function loadConfig() {
   nimKey.value = config.nimKey || '';
   nimModel.value = config.nimModel || 'meta/llama-3.1-8b-instruct';
   groqKey.value = config.groqKey || '';
+  groqModel.value = config.groqModel || 'llama-3.3-70b-versatile';
   searchToggle.checked = config.searchEnabled !== false;
 }
 
@@ -110,6 +113,7 @@ function setupEventListeners() {
     config.nimKey = nimKey.value.trim();
     config.nimModel = nimModel.value.trim();
     config.groqKey = groqKey.value.trim();
+    config.groqModel = groqModel.value.trim();
     config.searchEnabled = searchToggle.checked;
 
     localStorage.setItem('candidate_ai_config', JSON.stringify(config));
@@ -175,7 +179,7 @@ async function classifyFollowUp(newQuery) {
         'Authorization': `Bearer ${config.groqKey}`
       },
       body: JSON.stringify({
-        model: 'meta-llama/llama-4-scout-17b-16e-instruct',
+        model: config.groqModel || 'llama-3.3-70b-versatile',
         messages: [
           {
             role: 'system',
@@ -219,7 +223,7 @@ async function streamGroqChatCompletions(prompt, onDoneCallback) {
     [{ role: 'user', content: prompt }];
 
   const payload = {
-    model: 'meta-llama/llama-4-scout-17b-16e-instruct',
+    model: config.groqModel || 'llama-3.3-70b-versatile',
     messages: messages,
     stream: true,
     temperature: 0.2,
@@ -349,7 +353,7 @@ async function streamGeneralFollowUp(query) {
   });
 
   const payload = {
-    model: 'meta-llama/llama-4-scout-17b-16e-instruct',
+    model: config.groqModel || 'llama-3.3-70b-versatile',
     messages: messages,
     stream: true,
     temperature: 0.3,
@@ -419,7 +423,7 @@ async function submitQuestion() {
   }
 }
 
-// Handle standard new text questions via standard DDG search + Groq Llama 4 solver
+// Handle standard new text questions via standard DDG search + Groq Llama solver
 async function processNewQuestion(query) {
   let searchResults = [];
 
