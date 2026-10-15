@@ -9,6 +9,7 @@
   --color-primary-glow: rgba(99, 102, 241, 0.4);
   --color-success: #10b981; /* Emerald */
   --color-warning: #f59e0b; /* Amber */
+  --color-danger: #ef4444; /* Rose/Red */
   --color-text-main: #f3f4f6;
   --color-text-muted: #9ca3af;
   --color-text-dark: #4b5563;
@@ -144,6 +145,12 @@ body {
   background-color: var(--color-success);
   box-shadow: 0 0 10px var(--color-success);
   animation: pulse 1.2s infinite alternate;
+}
+
+.status-indicator.error {
+  background-color: var(--color-danger);
+  box-shadow: 0 0 10px var(--color-danger);
+  animation: pulse 0.8s infinite alternate;
 }
 
 .status-text {

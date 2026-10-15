@@ -33,4 +33,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Transcribe system audio array buffer
   transcribeAudio: (arrayBuffer, groqKey) => ipcRenderer.invoke('transcribe-audio', { arrayBuffer, groqKey }),
 
+  // Get environment config fallback (e.g. from .env)
+  getEnvConfig: () => ipcRenderer.invoke('get-env-config')
 });

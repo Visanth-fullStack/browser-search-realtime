@@ -1,6 +1,34 @@
 const { app, BrowserWindow, ipcMain, desktopCapturer } = require('electron');
 const path = require('path');
+const fs = require('fs');
 const cheerio = require('cheerio');
+
+// Auto-load .env file from project root if present
+try {
+  const envPath = path.join(__dirname, '.env');
+  if (fs.existsSync(envPath)) {
+    const envContent = fs.readFileSync(envPath, 'utf8');
+    envContent.split(/\r?\n/).forEach(line => {
+      const trimmed = line.trim();
+      if (trimmed && !trimmed.startsWith('#')) {
+        const eqIdx = trimmed.indexOf('=');
+        if (eqIdx !== -1) {
+          const key = trimmed.slice(0, eqIdx).trim();
+          let val = trimmed.slice(eqIdx + 1).trim();
+          if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+            val = val.slice(1, -1);
+          }
+          if (!process.env[key]) {
+            process.env[key] = val;
+          }
+        }
+      }
+    });
+    console.log('[Env] Successfully loaded environment configuration from .env');
+  }
+} catch (e) {
+  console.warn('[Env] Failed to read .env file:', e.message);
+}
 
 let mainWindow;
 
@@ -180,12 +208,21 @@ ipcMain.handle('get-system-audio-source-id', async () => {
   }
 });
 
+// IPC Handler to query default environment config (e.g. from .env)
+ipcMain.handle('get-env-config', () => {
+  return {
+    groqKey: process.env.GROQ_API_KEY || '',
+    nimKey: process.env.NVIDIA_NIM_KEY || ''
+  };
+});
+
 // IPC Handler to upload audio segment and transcribe with Groq API Fast Whisper
 ipcMain.handle('transcribe-audio', async (event, { arrayBuffer, groqKey }) => {
   console.log(`[Audio] Received audio buffer of size: ${arrayBuffer.byteLength} bytes`);
   try {
-    if (!groqKey) {
-      throw new Error("Groq API Key is missing. Please configure it in settings.");
+    const key = (groqKey && groqKey.trim()) ? groqKey.trim() : (process.env.GROQ_API_KEY || '').trim();
+    if (!key) {
+      throw new Error("Groq API Key is missing. Please configure it in settings or in your .env file.");
     }
 
     const formData = new FormData();
@@ -197,14 +234,21 @@ ipcMain.handle('transcribe-audio', async (event, { arrayBuffer, groqKey }) => {
     const response = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
       method: 'POST',
       headers: {
-        'Authorization': `Bearer ${groqKey}`
+        'Authorization': `Bearer ${key}`
       },
       body: formData
     });
 
     if (!response.ok) {
       const errText = await response.text();
-      throw new Error(`Groq API Error (${response.status}): ${errText}`);
+      let errorMsg = `Groq API Error (${response.status}): ${errText}`;
+      try {
+        const parsed = JSON.parse(errText);
+        if (parsed?.error?.message) {
+          errorMsg = `Groq API Error (${response.status}): ${parsed.error.message}`;
+        }
+      } catch (e) {}
+      throw new Error(errorMsg);
     }
 
     const data = await response.json();

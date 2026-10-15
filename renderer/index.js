@@ -33,7 +33,7 @@ let config = {
   nimKey: '',
   nimModel: 'meta/llama-3.1-8b-instruct',
   groqKey: '',
-  groqModel: 'llama-3.3-70b-versatile',
+  groqModel: 'openai/gpt-oss-120b',
   searchEnabled: true
 };
 let currentAbortController = null;
@@ -71,20 +71,40 @@ let sessionState = {
 };
 
 // Initialize App
-document.addEventListener('DOMContentLoaded', () => {
-  loadConfig();
+document.addEventListener('DOMContentLoaded', async () => {
+  await loadConfig();
   setupEventListeners();
   autoResizeInput();
 });
 
 // Load Config from LocalStorage
-function loadConfig() {
+async function loadConfig() {
   const saved = localStorage.getItem('candidate_ai_config');
   if (saved) {
     try {
       config = { ...config, ...JSON.parse(saved) };
+      // Auto-migrate deprecated/inaccessible model name if still present
+      if (config.groqModel === 'llama-3.3-70b-versatile' || config.groqModel === 'llama-3.1-8b-instant') {
+        config.groqModel = 'openai/gpt-oss-120b';
+        localStorage.setItem('candidate_ai_config', JSON.stringify(config));
+      }
     } catch (e) {
       console.error("Failed to parse config", e);
+    }
+  }
+
+  // Fallback to environment configuration (e.g., .env) if keys not yet in localStorage
+  if (window.electronAPI && window.electronAPI.getEnvConfig) {
+    try {
+      const envKeys = await window.electronAPI.getEnvConfig();
+      if (!config.groqKey && envKeys?.groqKey) {
+        config.groqKey = envKeys.groqKey;
+      }
+      if (!config.nimKey && envKeys?.nimKey) {
+        config.nimKey = envKeys.nimKey;
+      }
+    } catch (e) {
+      console.warn("Could not load env config", e);
     }
   }
 
@@ -92,7 +112,7 @@ function loadConfig() {
   nimKey.value = config.nimKey || '';
   nimModel.value = config.nimModel || 'meta/llama-3.1-8b-instruct';
   groqKey.value = config.groqKey || '';
-  groqModel.value = config.groqModel || 'llama-3.3-70b-versatile';
+  groqModel.value = config.groqModel || 'openai/gpt-oss-120b';
   searchToggle.checked = config.searchEnabled !== false;
 }
 
@@ -179,7 +199,7 @@ async function classifyFollowUp(newQuery) {
         'Authorization': `Bearer ${config.groqKey}`
       },
       body: JSON.stringify({
-        model: config.groqModel || 'llama-3.3-70b-versatile',
+        model: config.groqModel || 'openai/gpt-oss-120b',
         messages: [
           {
             role: 'system',
@@ -223,7 +243,7 @@ async function streamGroqChatCompletions(prompt, onDoneCallback) {
     [{ role: 'user', content: prompt }];
 
   const payload = {
-    model: config.groqModel || 'llama-3.3-70b-versatile',
+    model: config.groqModel || 'openai/gpt-oss-120b',
     messages: messages,
     stream: true,
     temperature: 0.2,
@@ -353,7 +373,7 @@ async function streamGeneralFollowUp(query) {
   });
 
   const payload = {
-    model: config.groqModel || 'llama-3.3-70b-versatile',
+    model: config.groqModel || 'openai/gpt-oss-120b',
     messages: messages,
     stream: true,
     temperature: 0.3,
@@ -704,8 +724,8 @@ function toggleVoiceCopilot() {
   if (isListening) {
     stopListening();
   } else {
-    if (!config.groqKey) {
-      alert("Please configure your Groq API Key in settings to use the Voice Copilot.");
+    if (!config.groqKey || !config.groqKey.trim()) {
+      alert("Please configure your Groq API Key in settings before enabling Voice Copilot.");
       settingsModal.classList.remove('hidden');
       return;
     }
@@ -1020,6 +1040,30 @@ async function transcribeAndQuery(blob) {
       questionInput.value = text;
       autoResizeInput();
       submitQuestion();
+    } else if (result && !result.success) {
+      console.error("[Voice Error] Transcription failed:", result.error);
+      const isAuthError = result.error && (
+        result.error.includes("401") ||
+        result.error.toLowerCase().includes("invalid api key") ||
+        result.error.toLowerCase().includes("invalid_api_key") ||
+        result.error.toLowerCase().includes("is missing")
+      );
+
+      if (isAuthError) {
+        updateStatus('error', 'Groq Key Invalid / Missing');
+        alert(`Groq Transcription Failed: Invalid or missing Groq API Key.\n\n${result.error}\n\nPlease click Settings (gear icon) and enter a valid Groq API Key from console.groq.com.`);
+        settingsModal.classList.remove('hidden');
+      } else {
+        updateStatus('error', 'Transcription Failed');
+      }
+
+      setTimeout(() => {
+        if (isListening) {
+          updateStatus('active', 'Voice Copilot Active (Listening System Audio)');
+        } else {
+          updateStatus('idle', 'Awaiting Question');
+        }
+      }, 4000);
     } else {
       console.log("[Voice] Segment silent or empty transcription.");
       // Restore status state
@@ -1031,11 +1075,14 @@ async function transcribeAndQuery(blob) {
     }
   } catch (err) {
     console.error("[Voice] Transcription trigger failed:", err);
-    if (isListening) {
-      updateStatus('active', 'Voice Copilot Active (Listening System Audio)');
-    } else {
-      updateStatus('idle', 'Awaiting Question');
-    }
+    updateStatus('error', 'Audio Processing Error');
+    setTimeout(() => {
+      if (isListening) {
+        updateStatus('active', 'Voice Copilot Active (Listening System Audio)');
+      } else {
+        updateStatus('idle', 'Awaiting Question');
+      }
+    }, 4000);
   }
 }
 
