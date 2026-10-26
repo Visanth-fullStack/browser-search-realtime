@@ -218,6 +218,7 @@ ipcMain.handle('get-env-config', () => {
 
 // IPC Handler to upload audio segment and transcribe with Groq API Fast Whisper
 ipcMain.handle('transcribe-audio', async (event, { arrayBuffer, groqKey }) => {
+  const startTime = Date.now();
   console.log(`[Audio] Received audio buffer of size: ${arrayBuffer.byteLength} bytes`);
   try {
     const key = (groqKey && groqKey.trim()) ? groqKey.trim() : (process.env.GROQ_API_KEY || '').trim();
@@ -229,8 +230,11 @@ ipcMain.handle('transcribe-audio', async (event, { arrayBuffer, groqKey }) => {
     const audioBlob = new Blob([arrayBuffer], { type: 'audio/webm' });
     formData.append('file', audioBlob, 'audio.webm');
     formData.append('model', 'whisper-large-v3-turbo');
+    formData.append('language', 'en'); // Skip language identification pass (~150-250ms speedup)
+    formData.append('temperature', '0'); // Force fast deterministic greedy decoding
+    formData.append('response_format', 'json');
 
-    console.log(`[Audio] Transcribing with Groq Fast Whisper...`);
+    console.log(`[Audio] Transcribing with Groq Fast Whisper (language=en, temp=0)...`);
     const response = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
       method: 'POST',
       headers: {
@@ -252,7 +256,8 @@ ipcMain.handle('transcribe-audio', async (event, { arrayBuffer, groqKey }) => {
     }
 
     const data = await response.json();
-    console.log(`[Audio] Transcribed text success: "${data.text || ''}"`);
+    const elapsedMs = Date.now() - startTime;
+    console.log(`[Audio] Transcribed in ${elapsedMs}ms: "${data.text || ''}"`);
     return { success: true, text: data.text || "" };
   } catch (error) {
     console.error(`[Audio Error] Transcription failed:`, error);

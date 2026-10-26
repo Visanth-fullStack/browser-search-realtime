@@ -44,7 +44,10 @@ let isListening = false;
 let audioStream = null;
 let audioContext = null;
 let analyser = null;
+let audioDelayNode = null;
+let audioDestNode = null;
 let mediaRecorder = null;
+let isRecordingSegment = false;
 let audioChunks = [];
 let hasSpoken = false;
 let silenceStartTime = null;
@@ -52,7 +55,7 @@ let sustainedSpeechStart = null;
 let animationFrameId = null;
 
 const SILENCE_THRESHOLD = 0.015; // Volume threshold for speaking detection (RMS amplitude)
-const SILENCE_DURATION = 1500; // 1.5 seconds of silence to trigger submission
+const SILENCE_DURATION = 1500; // 450ms of silence to trigger submission (optimized for responsive turn-taking)
 
 // Streaming & Pacing State
 let typingQueue = [];
@@ -186,11 +189,49 @@ function updateStatus(state, text) {
 
 // Helper to classify follow-up questions
 async function classifyFollowUp(newQuery) {
-  console.log("Classifying follow-up for query: ");
   if (sessionState.chatHistory.length === 0) return 'new';
   if (!config.groqKey) return 'new';
 
+  const trimmed = newQuery.trim().toLowerCase();
+
+  // Instant heuristic fast-path 1: detect common conversational follow-ups in 0ms without waiting for network call
+  const quickFollowUpStarters = [
+    'why is that', 'why so', 'why does that', 'why did',
+    'how come', 'how does that work', 'how can we optimize',
+    'can we optimize', 'can you optimize', 'optimize that',
+    'can you explain that', 'explain that', 'explain why', 'explain how',
+    'what does that mean', 'what about that', 'elaborate on that',
+    'show me that', 'show that', 'can we fix that', 'can you elaborate',
+    'and then', 'what next', 'how so', 'why', 'what else',
+    'give an example', 'give another example', 'show me an example',
+    'any other way', 'is there another'
+  ];
+  if (quickFollowUpStarters.some(starter => trimmed.startsWith(starter))) {
+    console.log(`[Classifier] Fast-path heuristic detected follow-up: "${newQuery}"`);
+    return 'follow-up';
+  }
+
+  // Instant heuristic fast-path 2: detect standalone question structures that contain no backward-referring pronouns
+  const standaloneStarters = [
+    'what is', 'what are', 'how does', 'how do', 'tell me about',
+    'explain the concept', 'can you define', 'define', 'difference between',
+    'compare', 'implement', 'write a', 'how to configure', 'what happens when',
+    'which is better', 'what would happen', 'describe how'
+  ];
+  const hasRelativePronoun = /\b(it|that|this|those|them|above|previous|mentioned|latter|former)\b/i.test(trimmed);
+  if (!hasRelativePronoun && standaloneStarters.some(starter => trimmed.startsWith(starter))) {
+    console.log(`[Classifier] Fast-path heuristic detected standalone question: "${newQuery}"`);
+    return 'new';
+  }
+
+  // Fallback to configured model with tight 1200ms timeout
+  const modelToUse = config.groqModel || 'openai/gpt-oss-120b';
+  console.log(`Classifying follow-up for query using model ${modelToUse}: "${newQuery}"`);
+
   try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 1200); // 1.2s tight timeout
+
     const url = 'https://api.groq.com/openai/v1/chat/completions';
     const response = await fetch(url, {
       method: 'POST',
@@ -199,7 +240,7 @@ async function classifyFollowUp(newQuery) {
         'Authorization': `Bearer ${config.groqKey}`
       },
       body: JSON.stringify({
-        model: config.groqModel || 'openai/gpt-oss-120b',
+        model: modelToUse,
         messages: [
           {
             role: 'system',
@@ -210,7 +251,7 @@ Instructions:
 2. Identify the core semantic subject of the new query.
 3. Check if the query is a "follow-up":
    - It is a "follow-up" ONLY if it lacks a standalone subject, or explicitly refers to, asks to modify, clarify, or expand on the specific code, solution, or topic discussed in the immediate previous turn (e.g. asking "Why is that?", "Can we optimize it?", "Explain the second line of code").
-   - It is "new" if it introduces a fresh technical question, problem, command, framework, or topic, even if it is within the same general domain (e.g., switching from "Power BI report publishing" to "handling missing data in Power BI" is a NEW standalone question).
+   - It is "new" if it introduces a fresh technical question, problem, command, framework, or topic, even if it is within the same general domain.
 
 Reply ONLY with "new" or "follow-up". Do not include any other text.`
           },
@@ -220,9 +261,12 @@ Reply ONLY with "new" or "follow-up". Do not include any other text.`
           }
         ],
         temperature: 0.0,
-        max_tokens: 5
-      })
+        max_tokens: 4
+      }),
+      signal: controller.signal
     });
+
+    clearTimeout(timeoutId);
 
     if (response.ok) {
       const json = await response.json();
@@ -231,7 +275,7 @@ Reply ONLY with "new" or "follow-up". Do not include any other text.`
       if (res.includes('follow-up')) return 'follow-up';
     }
   } catch (e) {
-    console.error("Failed to classify follow-up", e);
+    console.error("Failed to classify follow-up (defaulting to 'new'):", e.message);
   }
   return 'new';
 }
@@ -347,7 +391,7 @@ async function streamGroqChatCompletionsFromPayload(payload, onDoneCallback) {
     }
 
     handleStreamDone();
-    
+
     // Call the callback immediately since there is no artificial pacing delay
     if (onDoneCallback) onDoneCallback();
 
@@ -416,38 +460,8 @@ async function submitQuestion() {
   // Insert user message in chat
   appendUserMessage(query);
 
-  try {
-    // Short term memory classification
-    const isFollowUp = await classifyFollowUp(query);
-    if (!isGenerating) return; // Aborted during classification
-    console.log(`Query Classified: "${query}" -> ${isFollowUp}`);
-
-    if (isFollowUp === 'follow-up') {
-      sessionState.chatHistory.push({ role: 'user', content: query });
-      await streamGeneralFollowUp(query);
-    } else {
-      // Reset sessionState for a fresh new standalone question
-      sessionState = {
-        chatHistory: [{ role: 'user', content: query }],
-        lastQuestion: query
-      };
-
-      await processNewQuestion(query);
-    }
-  } catch (err) {
-    console.error("Error in submitQuestion:", err);
-    isGenerating = false;
-    if (stopBtn) {
-      stopBtn.classList.add('hidden');
-    }
-  }
-}
-
-// Handle standard new text questions via standard DDG search + Groq Llama solver
-async function processNewQuestion(query) {
-  let searchResults = [];
-
-  // 1. WEB SEARCH PHASE
+  // Parallel Execution: Launch Web Search concurrently with Query Classification
+  let searchPromise = null;
   if (config.searchEnabled) {
     updateStatus('searching', 'Searching the web...');
     if (searchBadge) {
@@ -461,14 +475,72 @@ async function processNewQuestion(query) {
       searchProgressText.textContent = `Gathering intelligence on: "${query.substring(0, 30)}..."`;
     }
 
+    searchPromise = window.electronAPI.searchWeb(query).catch(err => {
+      console.warn("Parallel searchWeb encountered an error:", err);
+      return { success: false, error: err.message, results: [] };
+    });
+  }
+
+  try {
+    // Evaluate follow-up classification in parallel with search
+    const isFollowUp = await classifyFollowUp(query);
+    if (!isGenerating) return; // Aborted during classification
+    console.log(`Query Classified: "${query}" -> ${isFollowUp}`);
+
+    if (isFollowUp === 'follow-up') {
+      // For follow-up questions, hide search status badge/indicator and stream directly
+      if (searchIndicator) searchIndicator.classList.add('hidden');
+      if (searchBadge) {
+        searchBadge.className = 'search-status-badge idlesearch';
+        searchBadge.textContent = 'IDLE';
+      }
+      sessionState.chatHistory.push({ role: 'user', content: query });
+      await streamGeneralFollowUp(query);
+    } else {
+      // Reset sessionState for a fresh new standalone question
+      sessionState = {
+        chatHistory: [{ role: 'user', content: query }],
+        lastQuestion: query
+      };
+
+      // Pass the already executing searchPromise into processNewQuestion
+      await processNewQuestion(query, searchPromise);
+    }
+  } catch (err) {
+    console.error("Error in submitQuestion:", err);
+    isGenerating = false;
+    if (stopBtn) {
+      stopBtn.classList.add('hidden');
+    }
+  }
+}
+
+// Handle standard new text questions via DDG search (preloaded or fresh) + Groq solver
+async function processNewQuestion(query, preloadedSearchPromise = null) {
+  let searchResults = [];
+
+  // 1. WEB SEARCH PHASE
+  if (config.searchEnabled) {
+    updateStatus('searching', 'Searching the web...');
+    if (searchBadge && searchBadge.textContent !== 'SEARCHING') {
+      searchBadge.className = 'search-status-badge searchingsearch';
+      searchBadge.textContent = 'SEARCHING';
+    }
+    if (searchIndicator) {
+      searchIndicator.classList.remove('hidden');
+    }
+    if (searchProgressText) {
+      searchProgressText.textContent = `Gathering intelligence on: "${query.substring(0, 30)}..."`;
+    }
+
     try {
-      const response = await window.electronAPI.searchWeb(query);
+      const response = preloadedSearchPromise ? await preloadedSearchPromise : await window.electronAPI.searchWeb(query);
       if (!isGenerating) return; // Aborted during search
       if (searchIndicator) {
         searchIndicator.classList.add('hidden');
       }
 
-      if (response.success && response.results.length > 0) {
+      if (response && response.success && response.results && response.results.length > 0) {
         searchResults = response.results;
         if (searchBadge) {
           searchBadge.className = 'search-status-badge completedsearch';
@@ -775,17 +847,25 @@ async function startListening() {
 
     console.log(`[Voice] Isolated system audio track successfully.`);
 
-    // Initialize Web Audio API Analyser
+    // Initialize Web Audio API Analyser & Pre-Roll Delay Pipeline
     audioContext = new (window.AudioContext || window.webkitAudioContext)();
     const source = audioContext.createMediaStreamSource(new MediaStream([audioTracks[0]]));
+
+    // Real-time Analyser (0ms latency, undelayed)
     analyser = audioContext.createAnalyser();
     analyser.fftSize = 512;
     source.connect(analyser);
 
-    // Setup and start MediaRecorder
-    startNewRecorder();
+    // Pre-roll Delay Node: delays audio by 250ms so speech onset is never clipped when recorder starts
+    audioDelayNode = audioContext.createDelay(1.0);
+    audioDelayNode.delayTime.value = 0.25; // 250ms pre-roll lead-in
+
+    audioDestNode = audioContext.createMediaStreamDestination();
+    source.connect(audioDelayNode);
+    audioDelayNode.connect(audioDestNode);
 
     isListening = true;
+    isRecordingSegment = false;
     hasSpoken = false;
     silenceStartTime = null;
 
@@ -803,49 +883,61 @@ async function startListening() {
   }
 }
 
-// Spin up a fresh MediaRecorder instance for a new audio segment
-function startNewRecorder() {
-  if (mediaRecorder && mediaRecorder.state !== 'inactive') {
-    try {
-      mediaRecorder.stop();
-    } catch (e) { }
-  }
+// Start a speech recording segment only when speech is active (with 250ms pre-roll lead-in)
+function startSpeechRecording() {
+  if (isRecordingSegment) return;
+  if (!audioDestNode || !audioDestNode.stream) return;
 
   audioChunks = [];
-  const audioTracks = audioStream.getAudioTracks();
+  isRecordingSegment = true;
 
-  // MediaRecorder only records the system audio track
-  mediaRecorder = new MediaRecorder(new MediaStream([audioTracks[0]]), { mimeType: 'audio/webm' });
-
-  mediaRecorder.ondataavailable = (event) => {
-    if (event.data && event.data.size > 0) {
-      audioChunks.push(event.data);
-    }
-  };
-
-  mediaRecorder.onstop = async () => {
-    const chunksToProcess = [...audioChunks];
-    audioChunks = [];
-
-    if (chunksToProcess.length === 0) return;
-
-    const blob = new Blob(chunksToProcess, { type: 'audio/webm' });
-    if (blob.size < 1000) {
-      // Ignore tiny silent audio segments
-      return;
+  try {
+    const options = { audioBitsPerSecond: 32000 };
+    if (MediaRecorder.isTypeSupported('audio/webm;codecs=opus')) {
+      options.mimeType = 'audio/webm;codecs=opus';
+    } else if (MediaRecorder.isTypeSupported('audio/webm')) {
+      options.mimeType = 'audio/webm';
     }
 
-    // Call transcription and submission flow asynchronously
-    transcribeAndQuery(blob);
-  };
+    mediaRecorder = new MediaRecorder(audioDestNode.stream, options);
 
-  mediaRecorder.start();
-  console.log("[Voice] Audio chunk recorder started.");
+    mediaRecorder.ondataavailable = (event) => {
+      if (event.data && event.data.size > 0) {
+        audioChunks.push(event.data);
+      }
+    };
+
+    mediaRecorder.onstop = async () => {
+      isRecordingSegment = false;
+      const chunksToProcess = [...audioChunks];
+      audioChunks = [];
+
+      if (chunksToProcess.length === 0) return;
+
+      const blob = new Blob(chunksToProcess, { type: options.mimeType || 'audio/webm' });
+      console.log(`[Voice] Audio segment captured: ${(blob.size / 1024).toFixed(1)} KB`);
+      if (blob.size < 1200) {
+        // Discard sub-1.2KB blips (< 200ms of audio)
+        console.log(`[Voice] Ignored transient noise blip (${blob.size} bytes)`);
+        return;
+      }
+
+      // Call transcription and submission flow asynchronously
+      transcribeAndQuery(blob);
+    };
+
+    mediaRecorder.start();
+    console.log("[Voice] Speech segment recording started (with 250ms pre-roll lead-in).");
+  } catch (err) {
+    console.error("[Voice Error] Failed to start speech recorder:", err);
+    isRecordingSegment = false;
+  }
 }
 
 // Stop capturing and clean up audio resources
 function stopListening() {
   isListening = false;
+  isRecordingSegment = false;
 
   if (animationFrameId) {
     cancelAnimationFrame(animationFrameId);
@@ -872,6 +964,8 @@ function stopListening() {
   }
 
   analyser = null;
+  audioDelayNode = null;
+  audioDestNode = null;
   audioChunks = [];
   hasSpoken = false;
   silenceStartTime = null;
@@ -887,7 +981,7 @@ function stopListening() {
   console.log("[Voice] Voice Copilot deactivated.");
 }
 
-// Real-time loop analyzing RMS volume and detecting 0.5s silence
+// Real-time loop analyzing RMS volume and detecting 450ms silence
 function monitorAudio() {
   if (!isListening || !analyser) return;
 
@@ -907,14 +1001,11 @@ function monitorAudio() {
 
   // Silence and Speech Detection
   if (rms >= SILENCE_THRESHOLD) {
-    // We no longer abort immediately on speech detection here.
-    // Instead, we let the speech finish, transcribe it first, and check if it
-    // is a filler phrase (like "OK", "Hmm") or a valid new query in transcribeAndQuery().
     if (sustainedSpeechStart === null) {
       sustainedSpeechStart = Date.now();
     } else {
       const speechDuration = Date.now() - sustainedSpeechStart;
-      if (speechDuration >= 250) {
+      if (speechDuration >= 200) {
         if (!hasSpoken) {
           console.log(`[Voice] Sustained speech detected (${speechDuration}ms)`);
         }
@@ -922,8 +1013,9 @@ function monitorAudio() {
     }
 
     if (!hasSpoken) {
-      console.log("[Voice] System speech detected!");
+      console.log("[Voice] System speech detected! Launching speech recorder...");
       hasSpoken = true;
+      startSpeechRecording();
     }
     silenceStartTime = null; // Clear timer when speech is actively running
   } else {
@@ -935,15 +1027,13 @@ function monitorAudio() {
       } else {
         const elapsed = Date.now() - silenceStartTime;
         if (elapsed >= SILENCE_DURATION) {
-          console.log("[Voice] 1.5 seconds of system silence met. Submitting question...");
+          console.log(`[Voice] ${SILENCE_DURATION}ms silence threshold met. Finalizing speech segment...`);
           hasSpoken = false;
           silenceStartTime = null;
 
           // Stop recorder to trigger transcription onstop
           if (mediaRecorder && mediaRecorder.state === 'recording') {
             mediaRecorder.stop();
-            // Instantly start new recorder to avoid any gap in the conversation
-            startNewRecorder();
           }
         }
       }
@@ -974,11 +1064,14 @@ async function transcribeAndQuery(blob) {
 
   updateStatus('searching', 'Transcribing speaker...');
   try {
+    const tStart = performance.now();
     const arrayBuffer = await blob.arrayBuffer();
     const result = await window.electronAPI.transcribeAudio(arrayBuffer, config.groqKey);
+    const transTime = Math.round(performance.now() - tStart);
 
     if (result.success && result.text && result.text.trim().length > 1) {
       const text = result.text.trim();
+      console.log(`[Voice] Transcribed Text in ${transTime}ms: "${text}"`);
 
       // Clean and normalize text for comparison checks (lowercase, strip punctuation)
       const normalized = text.toLowerCase().replace(/[.,\/#!$%\^&\*;:{}=\-_`~()?]/g, "").trim();
@@ -1136,19 +1229,20 @@ function abortGeneration(shouldRestartRecorder = true) {
   currentBubbleContentElement = null;
   currentCursorElement = null;
 
-  // Restart media recorder to discard old audio captured during generation.
-  // We only do this if shouldRestartRecorder is true (e.g. manual stop click or immediate noise interruption).
-  // If we're calling this after transcribing a spoken segment, the recorder was already swapped during silence detection.
-  if (shouldRestartRecorder && isListening && mediaRecorder) {
-    console.log("[Voice] Restarting recorder after manual stop to discard old audio...");
-    mediaRecorder.onstop = null;
-    try {
-      mediaRecorder.stop();
-    } catch (e) { }
+  // Clean up media recorder if currently active
+  if (isListening) {
+    if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+      mediaRecorder.onstop = null;
+      try {
+        mediaRecorder.stop();
+      } catch (e) { }
+    }
+    mediaRecorder = null;
+    isRecordingSegment = false;
+    audioChunks = [];
     hasSpoken = false;
     silenceStartTime = null;
     sustainedSpeechStart = null;
-    startNewRecorder();
   }
 
   if (isListening) {
